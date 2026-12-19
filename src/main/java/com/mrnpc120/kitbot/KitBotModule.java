@@ -688,6 +688,13 @@ public class KitBotModule extends Module {
         return link.isEmpty() ? "" : " Join our Discord: " + link;
     }
 
+    /** " at x y z (dimension)" when send-coordinates is on, otherwise empty. */
+    private String coordsText() {
+        if (!discordCoords.get() || mc.player == null || mc.world == null) return "";
+        var at = mc.player.getEntityPos();
+        return String.format(Locale.ROOT, " at %.0f %.0f %.0f (%s)", at.x, at.y, at.z, mc.world.getRegistryKey().getValue());
+    }
+
     private void status(String message) {
         if (discordStatus.get()) discord("[Kit Bot] " + message);
     }
@@ -1057,7 +1064,7 @@ public class KitBotModule extends Module {
     private void checkTeleport() {
         boolean moved = mc.world.getRegistryKey() != startDimension || mc.player.getEntityPos().distanceTo(startPos) > tpDistance.get();
         if (moved) {
-            status("Teleported. Waiting for " + order.player + " to come close.");
+            status("Teleported" + coordsText() + ". Waiting for " + order.player + " to come close.");
             setState(State.WAIT_TARGET, commandDelay.get());
         }
         else if (ticks > timeout.get()) {
@@ -1120,7 +1127,7 @@ public class KitBotModule extends Module {
         }
         if (ticks > timeout.get()) {
             // Not near the requester: go home without dropping anything.
-            status(order.player + " did not come close in time. Going home with the kits.");
+            status(order.player + " did not come close in time" + coordsText() + ". Going home with the kits.");
             ChatUtils.sendPlayerMsg(homeCommand.get());
             setState(State.HOME, commandDelay.get() * 3);
         }
