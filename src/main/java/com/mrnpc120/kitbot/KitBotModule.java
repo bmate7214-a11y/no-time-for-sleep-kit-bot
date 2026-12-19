@@ -130,6 +130,9 @@ public class KitBotModule extends Module {
         .name("send-coordinates").description("Include the delivery coordinates in the Discord message.")
         .defaultValue(false).build());
 
+    private final Setting<Boolean> discordStatus = sgDiscord.add(new BoolSetting.Builder()
+        .name("status-updates").description("Post every step of an order to Discord (collecting, teleporting, delivering, going home).")
+        .defaultValue(true).build());
     private final Setting<String> discordToken = sgDiscord.add(new StringSetting.Builder()
         .name("bot-token").description("Discord bot token. SECRET: stored in plain text in your Meteor config, never share it. Empty = bot off.")
         .defaultValue("").build());
@@ -166,6 +169,7 @@ public class KitBotModule extends Module {
     private boolean stashing;
     private int ticks, delay, taken, walkTries;
     private BlockPos standPos;
+    private boolean walkAnnounced;
     private Vec3d startPos, homePos;
     private Object homeDimension;
     private Object startDimension;
@@ -488,6 +492,10 @@ public class KitBotModule extends Module {
         } catch (java.util.concurrent.RejectedExecutionException ignored) {}
     }
 
+    private void status(String message) {
+        if (discordStatus.get()) discord("[Kit Bot] " + message);
+    }
+
     private void discord(String message) {
         String url = discordUrl.get().trim();
         if (url.isEmpty()) {
@@ -594,10 +602,14 @@ public class KitBotModule extends Module {
                 }
             }
             case RESPAWN -> {
+                status("Going home.");
                 ChatUtils.sendPlayerMsg(homeCommand.get());
                 setState(State.HOME, commandDelay.get() * 3);
             }
-            case HOME -> reset();
+            case HOME -> {
+                status("Back home. Ready for the next order.");
+                reset();
+            }
         }
     }
 
@@ -608,6 +620,8 @@ public class KitBotModule extends Module {
             return;
         }
         stopPath();
+        walkAnnounced = false;
+        status("Starting the order for " + order.player + ": " + order.kits() + " (rank: " + order.rank() + "). Collecting the shulkers.");
         needed = new LinkedHashMap<>(order.kits);
         taken = 0;
         // Anything left from a failed order goes back first, so it is never given to someone else.
@@ -748,6 +762,10 @@ public class KitBotModule extends Module {
             return;
         }
         if (useBaritone.get() && mc.player.getEyePos().distanceTo(Vec3d.ofCenter(pos)) > 4.5) {
+            if (!walkAnnounced) {
+                walkAnnounced = true;
+                status("Walking to a kit container.");
+            }
             walkTries = 0;
             standPos = standNear(pos);
             PathManagers.get().moveTo(standPos);
@@ -834,12 +852,16 @@ public class KitBotModule extends Module {
         startPos = mc.player.getEntityPos();
         startDimension = mc.world.getRegistryKey();
         ChatUtils.sendPlayerMsg(tpCommand.get().replace("{player}", order.player));
+        status("Collected " + taken + " shulker(s). Sent a teleport request to " + order.player + " and waiting for them to accept.");
         setState(State.TELEPORT, commandDelay.get());
     }
 
     private void checkTeleport() {
         boolean moved = mc.world.getRegistryKey() != startDimension || mc.player.getEntityPos().distanceTo(startPos) > tpDistance.get();
-        if (moved) setState(State.WAIT_TARGET, commandDelay.get());
+        if (moved) {
+            status("Teleported. Waiting for " + order.player + " to come close.");
+            setState(State.WAIT_TARGET, commandDelay.get());
+        }
         else if (ticks > timeout.get()) {
             reply(order.player, "Teleport timed out, order cancelled.");
             discord("[Kit Bot] Teleport timed out for " + order.player + ", order cancelled.");
@@ -888,9 +910,11 @@ public class KitBotModule extends Module {
                 boolean nearHome = homePos != null && homeProtectRadius.get() > 0 && mc.world.getRegistryKey() == homeDimension
                     && mc.player.getEntityPos().distanceTo(homePos) <= homeProtectRadius.get();
                 if (returnMode.get() == ReturnMode.KILL && !nearHome) {
+                    status("Delivering to " + order.player + ": dropping the kits (the bot dies and respawns).");
                     ChatUtils.sendPlayerMsg(killCommand.get());
                     setState(State.WAIT_DEATH, 0);
                 } else {
+                    status("Delivering to " + order.player + ": throwing the shulkers on the ground.");
                     setState(State.DROP, 0);
                 }
                 return;
@@ -898,6 +922,7 @@ public class KitBotModule extends Module {
         }
         if (ticks > timeout.get()) {
             // Not near the requester: go home without dropping anything.
+            status(order.player + " did not come close in time. Going home with the kits.");
             ChatUtils.sendPlayerMsg(homeCommand.get());
             setState(State.HOME, commandDelay.get() * 3);
         }
