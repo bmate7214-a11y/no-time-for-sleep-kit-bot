@@ -133,6 +133,9 @@ public class KitBotModule extends Module {
     private final Setting<Boolean> discordStatus = sgDiscord.add(new BoolSetting.Builder()
         .name("status-updates").description("Post every step of an order to Discord (collecting, teleporting, delivering, going home).")
         .defaultValue(true).build());
+    private final Setting<Boolean> discordOnly = sgDiscord.add(new BoolSetting.Builder()
+        .name("discord-only-orders").description("Orders whispered in game are refused, with the invite link. Orders are only taken on Discord.")
+        .defaultValue(false).build());
     private final Setting<String> discordInvite = sgDiscord.add(new StringSetting.Builder()
         .name("invite-link").description("Sent to anyone who whispers the bot !discord. Empty = the bot does not answer !discord.")
         .defaultValue("").build());
@@ -262,7 +265,11 @@ public class KitBotModule extends Module {
             return;
         }
 
-        handleOrder(player, args, rankOf(player), message -> reply(player, message));
+        if (discordOnly.get()) {
+            reply(player, "Orders are only taken on Discord." + inviteSuffix());
+            return;
+        }
+        handleOrder(player, args, rankOf(player), message -> reply(player, message.startsWith("Only ranked") ? message + inviteSuffix() : message));
     }
 
     /** Shared by in-game whispers and Discord. args[0] is !kit, the rest are kit names and amounts. */
@@ -504,6 +511,11 @@ public class KitBotModule extends Module {
                 }
             });
         } catch (java.util.concurrent.RejectedExecutionException ignored) {}
+    }
+
+    private String inviteSuffix() {
+        String link = discordInvite.get().trim();
+        return link.isEmpty() ? "" : " Join our Discord: " + link;
     }
 
     private void status(String message) {
