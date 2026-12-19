@@ -133,6 +133,9 @@ public class KitBotModule extends Module {
     private final Setting<Boolean> discordStatus = sgDiscord.add(new BoolSetting.Builder()
         .name("status-updates").description("Post every step of an order to Discord (collecting, teleporting, delivering, going home).")
         .defaultValue(true).build());
+    private final Setting<String> discordInvite = sgDiscord.add(new StringSetting.Builder()
+        .name("invite-link").description("Sent to anyone who whispers the bot !discord. Empty = the bot does not answer !discord.")
+        .defaultValue("").build());
     private final Setting<String> discordToken = sgDiscord.add(new StringSetting.Builder()
         .name("bot-token").description("Discord bot token. SECRET: stored in plain text in your Meteor config, never share it. Empty = bot off.")
         .defaultValue("").build());
@@ -161,6 +164,7 @@ public class KitBotModule extends Module {
     private final LinkedList<Order> queue = new LinkedList<>();
     private static final java.net.http.HttpClient HTTP = java.net.http.HttpClient.newHttpClient();
     private final Map<String, Long> lastOrder = new HashMap<>();
+    private final Map<String, Long> lastInvite = new HashMap<>();
     private final Deque<BlockPos> chests = new ArrayDeque<>();
     private final Map<BlockPos, String> signKit = new HashMap<>();
     private State state = State.IDLE;
@@ -229,7 +233,7 @@ public class KitBotModule extends Module {
         if (mc.player == null) return;
         String line = event.getMessage().getString();
         String[] parsed = parse(line);
-        if (debug.get() && line.toLowerCase(Locale.ROOT).contains("!kit")) {
+        if (debug.get() && (line.toLowerCase(Locale.ROOT).contains("!kit") || line.toLowerCase(Locale.ROOT).contains("!discord"))) {
             info("Chat line: %s | understood: %s", line, parsed == null ? "NOT understood" : parsed[0] + " -> " + parsed[1]);
         }
         if (parsed == null) return;
@@ -237,6 +241,16 @@ public class KitBotModule extends Module {
         String player = parsed[0];
         String[] args = parsed[1].trim().toLowerCase(Locale.ROOT).split("\\s+");
         if (player.equalsIgnoreCase(mc.player.getGameProfile().name())) return;
+        if (args[0].equals("!discord")) {
+            String link = discordInvite.get().trim();
+            long now = System.currentTimeMillis();
+            // Answer each player at most once every 30 seconds.
+            if (!link.isEmpty() && now - lastInvite.getOrDefault(player.toLowerCase(Locale.ROOT), 0L) > 30_000L) {
+                lastInvite.put(player.toLowerCase(Locale.ROOT), now);
+                reply(player, "Join our Discord: " + link);
+            }
+            return;
+        }
         if (!args[0].equals("!kit") && !args[0].equals("!kits")) return;
         if (whitelistOnly.get() && whitelist.get().stream().noneMatch(player::equalsIgnoreCase)) {
             if (debug.get()) info("Ignored %s: whitelist-only is on and they are not on the whitelist.", player);
@@ -534,7 +548,9 @@ public class KitBotModule extends Module {
             if (m.find() && m.groupCount() >= 2) return new String[]{m.group(1), m.group(2)};
         } catch (java.util.regex.PatternSyntaxException ignored) {}
 
-        int at = lower.indexOf("!kit");
+        int kitAt = lower.indexOf("!kit");
+        int discordAt = lower.indexOf("!discord");
+        int at = kitAt < 0 ? discordAt : discordAt < 0 ? kitAt : Math.min(kitAt, discordAt);
         if (!fallbackDetection.get() || at < 0 || mc.getNetworkHandler() == null) return null;
         String before = line.substring(0, at);
         String best = null;

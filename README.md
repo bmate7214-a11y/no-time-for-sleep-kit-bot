@@ -68,3 +68,6 @@ to that channel. It cannot take orders from Discord. Keep the URL secret.
 4. In the module (Discord group) set bot-token, server-id, channel-id.
 5. Rank lines get a 7th field with role IDs: `vip|10|0|1||*|ROLEID1,ROLEID2`.
 6. In the channel: `!kit pvp 2 MinecraftName`. The bot checks the Discord role, applies the rank limits and queues the order.
+
+## !discord
+Set `invite-link` (Discord group). Anyone who whispers the bot `!discord` gets the link (once per 30 seconds per player).
