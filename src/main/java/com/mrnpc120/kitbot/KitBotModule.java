@@ -30,6 +30,7 @@ import com.google.gson.JsonParser;
 
 import java.io.IOException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -44,6 +45,9 @@ public class KitBotModule extends Module {
 
     private record Order(String player, LinkedHashMap<String, Integer> kits, int priority, String rank) {}
     private record Rank(String name, int max, int cooldown, int priority, Set<String> players, Set<String> kits, Set<String> roles) {}
+    private record Link(String name, String discordId) {}
+    private record Pending(String player, long expires) {}
+    private record RoleEntry(long expires, Set<String> roles) {}
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgControl = settings.createGroup("Control");
@@ -134,7 +138,10 @@ public class KitBotModule extends Module {
         .name("status-updates").description("Post every step of an order to Discord (collecting, teleporting, delivering, going home).")
         .defaultValue(true).build());
     private final Setting<Boolean> discordOnly = sgDiscord.add(new BoolSetting.Builder()
-        .name("discord-only-orders").description("Orders whispered in game are refused, with the invite link. Orders are only taken on Discord.")
+        .name("discord-only-orders").description("In game orders are only accepted from players who linked their Discord account (whisper !link). Others get the invite link.")
+        .defaultValue(false).build());
+    private final Setting<Boolean> requireLink = sgDiscord.add(new BoolSetting.Builder()
+        .name("require-link").description("Discord orders only work for Discord accounts that linked a Minecraft account (!link).")
         .defaultValue(false).build());
     private final Setting<String> discordInvite = sgDiscord.add(new StringSetting.Builder()
         .name("invite-link").description("Sent to anyone who whispers the bot !discord. Empty = the bot does not answer !discord.")
@@ -168,6 +175,10 @@ public class KitBotModule extends Module {
     private static final java.net.http.HttpClient HTTP = java.net.http.HttpClient.newHttpClient();
     private final Map<String, Long> lastOrder = new HashMap<>();
     private final Map<String, Long> lastInvite = new HashMap<>();
+    private final Map<String, Link> links = new HashMap<>();
+    private final Map<String, Pending> pending = new HashMap<>();
+    private final Map<String, RoleEntry> roleCache = new ConcurrentHashMap<>();
+    private final java.security.SecureRandom random = new java.security.SecureRandom();
     private final Deque<BlockPos> chests = new ArrayDeque<>();
     private final Map<BlockPos, String> signKit = new HashMap<>();
     private State state = State.IDLE;
@@ -200,6 +211,8 @@ public class KitBotModule extends Module {
         if (useBaritone.get() && PathManagers.get().getName().equalsIgnoreCase("none")) {
             warning("use-baritone is on, but Baritone was not found. Install Baritone, or turn use-baritone off.");
         }
+        loadLinks();
+        roleCache.clear();
         startDiscordBot();
         queue.clear();
         reset();
@@ -244,6 +257,10 @@ public class KitBotModule extends Module {
         String player = parsed[0];
         String[] args = parsed[1].trim().toLowerCase(Locale.ROOT).split("\\s+");
         if (player.equalsIgnoreCase(mc.player.getGameProfile().name())) return;
+        if (args[0].equals("!link") || args[0].equals("!unlink")) {
+            gameLink(player, args[0]);
+            return;
+        }
         if (args[0].equals("!discord")) {
             String link = discordInvite.get().trim();
             long now = System.currentTimeMillis();
@@ -265,11 +282,30 @@ public class KitBotModule extends Module {
             return;
         }
 
-        if (discordOnly.get()) {
-            reply(player, "Orders are only taken on Discord." + inviteSuffix());
+        Link link = links.get(player.toLowerCase(Locale.ROOT));
+        if (discordOnly.get() && link == null) {
+            reply(player, "Link your Discord account to order: whisper me !link." + inviteSuffix());
             return;
         }
-        handleOrder(player, args, rankOf(player), message -> reply(player, message.startsWith("Only ranked") ? message + inviteSuffix() : message));
+        if (link != null && poller != null) {
+            // The rank comes from the roles of the linked Discord account.
+            String name = player;
+            String[] orderArgs = args;
+            try {
+                poller.execute(() -> {
+                    Set<String> roles = null;
+                    try {
+                        roles = rolesOf(link.discordId());
+                    } catch (Exception ignored) {}
+                    Set<String> found = roles;
+                    mc.execute(() -> handleOrder(name, orderArgs,
+                        bestRank(found == null ? null : rankFromRoles(found), rankOf(name)), message -> reply(name, message)));
+                });
+                return;
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {}
+        }
+        handleOrder(player, args, rankOf(player), message -> reply(player,
+            message.startsWith("Only ranked") ? message + " Whisper me !link to connect your Discord rank." + inviteSuffix() : message));
     }
 
     /** Shared by in-game whispers and Discord. args[0] is !kit, the rest are kit names and amounts. */
@@ -450,7 +486,12 @@ public class KitBotModule extends Module {
             return;
         }
         String[] args = content.split("\\s+");
+        String authorId = author.get("id").getAsString();
         String command = args[0].toLowerCase(Locale.ROOT);
+        if (command.equals("!link") || command.equals("!unlink")) {
+            mc.execute(() -> discordLink(args, authorId));
+            return;
+        }
         if (!command.equals("!kit") && !command.equals("!kits")) return;
 
         Set<String> roles = new HashSet<>();
@@ -463,24 +504,153 @@ public class KitBotModule extends Module {
                 return;
             }
         }
-        mc.execute(() -> discordOrder(args, roles));
+        mc.execute(() -> discordOrder(args, roles, authorId));
     }
 
-    /** Runs on the game thread. Format: !kit <kit> [amount] ... <MinecraftName> */
-    private void discordOrder(String[] args, Set<String> roles) {
+    /** Runs on the game thread. Format: !kit <kit> [amount] ... [MinecraftName] (the name can be left out if you linked one account). */
+    private void discordOrder(String[] args, Set<String> roles, String authorId) {
         if (mc.player == null || mc.world == null || !isActive()) return;
         if (args[0].equalsIgnoreCase("!kits")) {
-            botSay("Kits: " + String.join(", ", kitNames.get()) + " | Use: !kit <kit> [amount] <MinecraftName>");
+            botSay("Kits: " + String.join(", ", kitNames.get()) + " | Use: !kit <kit> [amount] [MinecraftName]");
             return;
         }
-        String player = args[args.length - 1];
-        if (args.length < 3 || !player.matches("\\w{3,16}")) {
-            botSay("Use: !kit <kit> [amount] <MinecraftName>, for example: !kit " + (kitNames.get().isEmpty() ? "pvp" : kitNames.get().get(0)) + " 2 Steve");
+        String usage = "Use: !kit <kit> [amount] [MinecraftName], for example: !kit " + (kitNames.get().isEmpty() ? "pvp" : kitNames.get().get(0)) + " 2 Steve";
+        List<String> mine = new ArrayList<>();
+        for (Link l : links.values()) if (l.discordId().equals(authorId)) mine.add(l.name());
+        if (requireLink.get() && mine.isEmpty()) {
+            botSay("Link your Minecraft account first: whisper the bot !link in game, then write !link CODE here.");
             return;
         }
-        String[] orderArgs = new String[args.length - 1];
-        for (int i = 0; i < orderArgs.length; i++) orderArgs[i] = args[i].toLowerCase(Locale.ROOT);
-        handleOrder(player, orderArgs, rankFromRoles(roles), this::botSay);
+
+        String last = args[args.length - 1];
+        boolean lastIsKitWord = last.matches("\\d{1,2}") || kitNames.get().stream().anyMatch(last::equalsIgnoreCase);
+        String player;
+        int end = args.length;
+        if (args.length >= 2 && !lastIsKitWord) {
+            player = last;
+            end = args.length - 1;
+            if (!player.matches("\\w{3,16}")) {
+                botSay(usage);
+                return;
+            }
+            if (!mine.isEmpty() && mine.stream().noneMatch(player::equalsIgnoreCase)) {
+                botSay("You can only order for your own linked account: " + String.join(", ", mine));
+                return;
+            }
+        } else if (mine.size() == 1) {
+            player = mine.get(0);
+        } else {
+            botSay(mine.isEmpty() ? usage : "You have several linked accounts, add the name at the end.");
+            return;
+        }
+        if (end < 2) {
+            botSay(usage);
+            return;
+        }
+        String[] orderArgs = new String[end];
+        for (int i = 0; i < end; i++) orderArgs[i] = args[i].toLowerCase(Locale.ROOT);
+        handleOrder(player, orderArgs, bestRank(rankFromRoles(roles), rankOf(player)), this::botSay);
+    }
+
+    private Rank bestRank(Rank a, Rank b) {
+        if (a == null) return b;
+        if (b == null) return a;
+        return b.priority() > a.priority() ? b : a;
+    }
+
+    private Set<String> rolesOf(String discordId) throws Exception {
+        RoleEntry cached = roleCache.get(discordId);
+        if (cached != null && cached.expires() > System.currentTimeMillis()) return cached.roles();
+        JsonObject member = discordApi("GET", "/guilds/" + discordGuild.get().trim() + "/members/" + discordId, null).getAsJsonObject();
+        Set<String> roles = new HashSet<>();
+        for (JsonElement e : member.getAsJsonArray("roles")) roles.add(e.getAsString());
+        roleCache.put(discordId, new RoleEntry(System.currentTimeMillis() + 60_000L, roles));
+        return roles;
+    }
+
+    // Linking a Minecraft account to a Discord account with a one time code.
+
+    private void gameLink(String player, String command) {
+        String key = player.toLowerCase(Locale.ROOT);
+        if (command.equals("!unlink")) {
+            reply(player, links.remove(key) != null ? "Your Discord link was removed." : "You are not linked.");
+            saveLinks();
+            return;
+        }
+        if (poller == null) {
+            reply(player, "Discord linking is not set up on this bot.");
+            return;
+        }
+        if (links.containsKey(key)) {
+            reply(player, "You are already linked. Whisper me !unlink first if you want to change it.");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        pending.values().removeIf(p -> p.expires() < now || p.player().equalsIgnoreCase(player));
+        if (pending.size() > 200) return;
+        String alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        StringBuilder code = new StringBuilder();
+        for (int i = 0; i < 6; i++) code.append(alphabet.charAt(random.nextInt(alphabet.length())));
+        pending.put(code.toString(), new Pending(player, now + 600_000L));
+        reply(player, "Your link code is " + code + ". Write !link " + code + " in the Discord order channel within 10 minutes. Do not share it.");
+    }
+
+    private void discordLink(String[] args, String authorId) {
+        if (args[0].equalsIgnoreCase("!unlink")) {
+            int before = links.size();
+            links.values().removeIf(l -> l.discordId().equals(authorId));
+            saveLinks();
+            botSay(links.size() < before ? "Your Minecraft account(s) were unlinked." : "You have no linked Minecraft account.");
+            return;
+        }
+        if (args.length < 2) {
+            botSay("Use: !link CODE. You get the code by whispering the bot !link in game.");
+            return;
+        }
+        Pending p = pending.remove(args[1].toUpperCase(Locale.ROOT));
+        if (p == null || p.expires() < System.currentTimeMillis()) {
+            botSay("That code is invalid or expired. Whisper the bot !link in game to get a new one.");
+            return;
+        }
+        links.put(p.player().toLowerCase(Locale.ROOT), new Link(p.player(), authorId));
+        saveLinks();
+        botSay("Linked. The Minecraft account " + p.player() + " is now connected to your Discord account.");
+        reply(p.player(), "Your Minecraft account is now linked to your Discord account.");
+    }
+
+    private java.nio.file.Path linksPath() {
+        return mc.runDirectory.toPath().resolve("kitbot-links.json");
+    }
+
+    private void loadLinks() {
+        links.clear();
+        pending.clear();
+        try {
+            java.nio.file.Path path = linksPath();
+            if (!java.nio.file.Files.exists(path)) return;
+            JsonObject o = JsonParser.parseString(java.nio.file.Files.readString(path)).getAsJsonObject();
+            for (var e : o.entrySet()) {
+                JsonObject v = e.getValue().getAsJsonObject();
+                links.put(e.getKey(), new Link(v.get("name").getAsString(), v.get("discord").getAsString()));
+            }
+        } catch (Exception e) {
+            warning("Could not read kitbot-links.json: %s", e.getMessage());
+        }
+    }
+
+    private void saveLinks() {
+        try {
+            JsonObject o = new JsonObject();
+            for (var e : links.entrySet()) {
+                JsonObject v = new JsonObject();
+                v.addProperty("name", e.getValue().name());
+                v.addProperty("discord", e.getValue().discordId());
+                o.add(e.getKey(), v);
+            }
+            java.nio.file.Files.writeString(linksPath(), o.toString());
+        } catch (Exception e) {
+            error("Could not save kitbot-links.json: " + e.getMessage());
+        }
     }
 
     private Rank rankFromRoles(Set<String> roles) {

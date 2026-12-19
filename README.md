@@ -71,3 +71,10 @@ to that channel. It cannot take orders from Discord. Keep the URL secret.
 
 ## !discord
 Set `invite-link` (Discord group). Anyone who whispers the bot `!discord` gets the link (once per 30 seconds per player).
+
+## Linking Discord and Minecraft accounts
+1. In game, whisper the bot `!link`. It answers with a code (valid 10 minutes).
+2. In the Discord order channel write `!link CODE`.
+3. Now the player's in game orders use the roles of the linked Discord account, and on Discord `!kit pvp 2` works without typing a name.
+Remove it with `!unlink` (in game or on Discord). Links are stored in kitbot-links.json in your .minecraft folder.
+`discord-only-orders`: in game orders are accepted only from linked players. `require-link`: Discord orders only for linked accounts.
